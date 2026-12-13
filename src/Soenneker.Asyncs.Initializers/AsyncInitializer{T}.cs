@@ -3,53 +3,38 @@ using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Soenneker.Asyncs.Initializers.Abstract;
-using Soenneker.Asyncs.Locks;
-using Soenneker.Atomics.ValueBools;
 using Soenneker.Extensions.ValueTask;
 
 namespace Soenneker.Asyncs.Initializers;
 
 public sealed class AsyncInitializer<T> : IAsyncInitializer<T>
 {
-    private ValueAtomicBool _initialized;
-    private readonly byte _initializerKind;
-    private ValueAtomicBool _disposed;
-
-    private readonly AsyncLock _lock = new();
-
-    private Delegate? _initializer;
+    private InitializationGate _gate;
 
     public AsyncInitializer(Action<T> init)
     {
-        _initializer = init ?? throw new ArgumentNullException(nameof(init));
-        _initializerKind = 0;
+        _gate = new InitializationGate(init ?? throw new ArgumentNullException(nameof(init)), 0);
     }
 
     public AsyncInitializer(Action<T, CancellationToken> init)
     {
-        _initializer = init ?? throw new ArgumentNullException(nameof(init));
-        _initializerKind = 1;
+        _gate = new InitializationGate(init ?? throw new ArgumentNullException(nameof(init)), 1);
     }
 
     public AsyncInitializer(Func<T, ValueTask> initAsync)
     {
-        _initializer = initAsync ?? throw new ArgumentNullException(nameof(initAsync));
-        _initializerKind = 2;
+        _gate = new InitializationGate(initAsync ?? throw new ArgumentNullException(nameof(initAsync)), 2);
     }
 
     public AsyncInitializer(Func<T, CancellationToken, ValueTask> initAsync)
     {
-        _initializer = initAsync ?? throw new ArgumentNullException(nameof(initAsync));
-        _initializerKind = 3;
+        _gate = new InitializationGate(initAsync ?? throw new ArgumentNullException(nameof(initAsync)), 3);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public ValueTask Init(T value, CancellationToken cancellationToken = default)
     {
-        if (_disposed.Value)
-            throw new ObjectDisposedException(nameof(AsyncInitializer<T>));
-
-        if (_initialized.Read())
+        if (_gate.IsReady(nameof(AsyncInitializer<T>)))
             return ValueTask.CompletedTask;
 
         return InitSlowAsync(value, cancellationToken);
@@ -58,100 +43,75 @@ public sealed class AsyncInitializer<T> : IAsyncInitializer<T>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void InitSync(T value, CancellationToken cancellationToken = default)
     {
-        if (_disposed.Value)
-            throw new ObjectDisposedException(nameof(AsyncInitializer<T>));
-
-        if (_initialized.Read())
+        if (_gate.IsReady(nameof(AsyncInitializer<T>)))
             return;
 
         InitSlowSync(value, cancellationToken);
     }
 
-    public bool IsInitialized => _initialized.Read();
+    public bool IsInitialized => _gate.IsInitialized;
 
-    public void Dispose()
-    {
-        if (!_disposed.CompareAndSet(false, true))
-            return;
+    public void Dispose() => _gate.DisposeAsync().AwaitSync();
 
-        using (_lock.LockSync())
-        {
-            ClearInitializer_NoLock();
-            _initialized.VolatileWrite(false);
-        }
-    }
+    public ValueTask DisposeAsync() => _gate.DisposeAsync();
 
-    public async ValueTask DisposeAsync()
-    {
-        if (!_disposed.CompareAndSet(false, true))
-            return;
-
-        using (await _lock.Lock()
-                          .NoSync())
-        {
-            ClearInitializer_NoLock();
-            _initialized.VolatileWrite(false);
-        }
-    }
-
-    private ValueTask InvokeInitializer(T value, CancellationToken ct)
+    private ValueTask InvokeInitializer(Delegate callback, T value, CancellationToken ct)
     {
         // Each constructor fixes the callback type. The tag occupies existing field
         // padding and avoids repeated delegate type tests during initialization.
-        switch (_initializerKind)
+        switch (_gate.Kind)
         {
             case 0:
-                Unsafe.As<Action<T>>(_initializer)!(value);
+                Unsafe.As<Action<T>>(callback)!(value);
                 return default;
             case 1:
-                Unsafe.As<Action<T, CancellationToken>>(_initializer)!(value, ct);
+                Unsafe.As<Action<T, CancellationToken>>(callback)!(value, ct);
                 return default;
             case 2:
-                return Unsafe.As<Func<T, ValueTask>>(_initializer)!(value);
+                return Unsafe.As<Func<T, ValueTask>>(callback)!(value);
             default:
-                return Unsafe.As<Func<T, CancellationToken, ValueTask>>(_initializer)!(value, ct);
+                return Unsafe.As<Func<T, CancellationToken, ValueTask>>(callback)!(value, ct);
         }
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask InitSlowAsync(T value, CancellationToken ct)
     {
-        using (await _lock.Lock(ct)
-                          .NoSync())
+        Delegate? callback;
+        while (!_gate.TryEnter(nameof(AsyncInitializer<T>), ct, out callback, out Task? pending))
+            await pending.WaitAsync(ct).ConfigureAwait(false);
+
+        if (callback is null)
+            return;
+
+        try
         {
-            if (_disposed.Value)
-                throw new ObjectDisposedException(nameof(AsyncInitializer<T>));
-
-            if (_initialized.Read())
-                return;
-
-            await InvokeInitializer(value, ct)
-                .NoSync();
-
-            _initialized.VolatileWrite(true);
-
-            // allow GC of captured graphs / callbacks
-            ClearInitializer_NoLock();
+            await InvokeInitializer(callback, value, ct).NoSync();
+            callback = null;
+        }
+        finally
+        {
+            _gate.Complete(callback);
         }
     }
 
-    private void InitSlowSync(T value, CancellationToken cancellationToken)
+    private void InitSlowSync(T value, CancellationToken ct)
     {
-        using (_lock.LockSync(cancellationToken))
+        Delegate? callback;
+        while (!_gate.TryEnter(nameof(AsyncInitializer<T>), ct, out callback, out Task? pending))
+            pending.Wait(ct);
+
+        if (callback is null)
+            return;
+
+        try
         {
-            if (_disposed.Value)
-                throw new ObjectDisposedException(nameof(AsyncInitializer<T>));
-
-            if (_initialized.Read())
-                return;
-
-            InvokeInitializer(value, cancellationToken).AwaitSync();
-
-            _initialized.VolatileWrite(true);
-
-            // allow GC of captured graphs / callbacks
-            ClearInitializer_NoLock();
+            InvokeInitializer(callback, value, ct).AwaitSyncSafe();
+            callback = null;
+        }
+        finally
+        {
+            _gate.Complete(callback);
         }
     }
-
-    private void ClearInitializer_NoLock() => _initializer = null;
 }
